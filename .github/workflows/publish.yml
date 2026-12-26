@@ -6,20 +6,13 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  publish:
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.release.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '22'
-          cache: gradle
       - name: Read version from tag
         id: release
         shell: bash
@@ -30,14 +23,116 @@ jobs:
             exit 1
           fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - name: Test release
-        env:
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
-        run: bash ./gradlew --no-daemon "-PreleaseVersion=$RELEASE_VERSION" test
+
+  build-cli:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '22'
+          cache: gradle
+      - name: Test and package CLI
+        run: bash ./gradlew --no-daemon "-PreleaseVersion=$RELEASE_VERSION" test :cli:distZip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peel-cli-distribution
+          path: cli/build/distributions/peel-cli-${{ env.RELEASE_VERSION }}.zip
+          if-no-files-found: error
+
+  smoke-test:
+    needs: [version, build-cli]
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.release }}
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: peel-cli-distribution
+      - name: Smoke test ZIP distribution
+        shell: pwsh
+        run: |
+          $archive = "peel-cli-$env:RELEASE_VERSION.zip"
+          $destination = Join-Path $env:RUNNER_TEMP 'peel-cli-smoke'
+          if ($IsWindows) {
+            Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          } else {
+            unzip -q "$archive" -d "$destination"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $launcherName = if ($IsWindows) { 'peel.bat' } else { 'peel' }
+          $launcher = Join-Path $destination "peel-cli-$env:RELEASE_VERSION/bin/$launcherName"
+          $reportedVersion = & $launcher --version
+          if ($LASTEXITCODE -ne 0 -or $reportedVersion -ne "peel $env:RELEASE_VERSION") {
+            throw "Unexpected CLI version: $reportedVersion"
+          }
+          $source = Join-Path $destination 'smoke test.peel'
+          Set-Content -LiteralPath $source -Value '2 + 3;' -Encoding utf8
+          $output = & $launcher run $source --json
+          if ($LASTEXITCODE -ne 0 -or ($output | ConvertFrom-Json).result.value -ne 5) {
+            throw "Unexpected CLI result: $output"
+          }
+  publish:
+    needs: [version, smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '22'
+          cache: gradle
       - name: Publish Maven package
         env:
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_VERSION: ${{ needs.version.outputs.release }}
           ORG_GRADLE_PROJECT_githubPackagesUsername: ${{ github.actor }}
           ORG_GRADLE_PROJECT_githubPackagesPassword: ${{ secrets.GITHUB_TOKEN }}
         run: |
           bash ./gradlew --no-daemon "-PreleaseVersion=$RELEASE_VERSION" publishPeelPublicationToGithubPackagesRepository
+
+  release-cli:
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: peel-cli-distribution
+      - name: Publish GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.version.outputs.release }}
+        shell: bash
+        run: |
+          archive="peel-cli-$RELEASE_VERSION.zip"
+          sha256sum "$archive" > "$archive.sha256"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$archive" "$archive.sha256"
+          else
+            options=()
+            if [[ "$RELEASE_VERSION" == *-* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" \
+              --verify-tag --generate-notes "${options[@]}"
+          fi
