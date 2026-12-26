@@ -40,6 +40,51 @@ See [`docs/product/`](docs/product/) for detailed epic planning.
 
 ## Getting Started
 
+### Command-line tool
+
+For a tagged version with CLI assets, download `peel-cli-<version>.zip`
+from [GitHub Releases](https://github.com/flo-gehring/peel/releases).
+The accompanying `.zip.sha256` file contains the archive checksum.
+Extract the ZIP and use `bin/peel` on Linux or macOS and `bin/peel.bat`
+on Windows. The launcher requires Java 22 or later on your PATH or in
+`JAVA_HOME`.
+
+For example, save `amount * 1.19;` as `tax.peel` and
+`{"amount": 100}` as `inputs.json`:
+
+```bash
+./bin/peel analyze tax.peel --input amount --json
+./bin/peel run tax.peel --bindings inputs.json --json
+./bin/peel run tax.peel --bindings inputs.json --trace --json
+./bin/peel symbols --json
+./bin/peel blocks tax.peel --json
+```
+
+`analyze` checks source without executing it. Repeat `--input` for each
+externally provided variable. Diagnostic ranges use zero-based UTF-16
+offsets with an exclusive end. `run` uses the Core standard runtime and
+limits evaluation time to 5 seconds and execution to 100,000 steps. It
+expects bindings as a JSON object and uses empty bindings when the option
+is omitted. Decimal results use the Core trace representation, which
+encodes their exact value as a string.
+
+With `--json`, standard output contains a single JSON object. The
+`analyze` response contains `diagnostics`, `symbols`, `scopes` and
+`occurrences`. The `run` response contains `result`, with `trace` added
+on request. The discovery commands return `symbols` and `blocks`
+respectively. Command failures outside the analysis report use an
+`error` object with `code` and `message`.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success. Analysis warnings can be present. |
+| `1` | Analysis errors, a script error, or an execution limit. |
+| `2` | Invalid arguments, invalid bindings, or an unreadable input file. |
+
+Build the distribution from source with `./gradlew :cli:distZip` (or
+`gradlew.bat :cli:distZip` on Windows). The ZIP appears in
+`cli/build/distributions/`. Run `./gradlew :cli:test` to test the CLI.
+
 ### Build & Run
 
 ```bash
